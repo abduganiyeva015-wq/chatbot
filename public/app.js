@@ -13,11 +13,8 @@
     chatTitle: $('#chatTitle'),
     menuBtn: $('#menuBtn'),
     sidebar: $('.sidebar'),
-    apiBanner: $('#apiBanner'),
-    apiStatus: $('#apiStatus'),
-    apiStatusText: $('#apiStatusText'),
-    modelName: $('#modelName'),
     themeBtn: $('#themeBtn'),
+    soundBtn: $('#soundBtn'),
     toast: $('#toast'),
     attachBtn: $('#attachBtn'),
     fileInput: $('#fileInput'),
@@ -67,6 +64,29 @@
     busy: false,
     currentId: null,
   };
+
+  let audioCtx = null;
+  let soundOn = localStorage.getItem('nebula_sound') !== 'off';
+
+  function tick() {
+    if (!soundOn) return;
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1900, now);
+      osc.frequency.exponentialRampToValueAtTime(1100, now + 0.025);
+      gain.gain.setValueAtTime(0.09, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.045);
+    } catch {}
+  }
 
   /* ---------- Fayllar ---------- */
   const pendingFiles = [];
@@ -388,8 +408,12 @@
   }
 
   /* ---------- Events ---------- */
-  elements.sendBtn.onclick = () => send(elements.input.value);
+  elements.sendBtn.onclick = () => {
+    tick();
+    send(elements.input.value);
+  };
   elements.input.addEventListener('keydown', (e) => {
+    tick();
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       send(elements.input.value);
@@ -429,6 +453,14 @@
     elements.themeBtn.textContent = document.documentElement.classList.contains('light') ? '◉' : '◐';
   };
 
+  elements.soundBtn.onclick = () => {
+    soundOn = !soundOn;
+    localStorage.setItem('nebula_sound', soundOn ? 'on' : 'off');
+    elements.soundBtn.textContent = soundOn ? '🔊' : '🔇';
+    elements.soundBtn.title = soundOn ? 'Ovozni o\'chirish' : 'Ovozni yoqish';
+    if (soundOn) tick();
+  };
+
   $$('.suggestion').forEach((b) => {
     b.onclick = () => {
       const text = b.textContent;
@@ -439,24 +471,11 @@
 
   /* ---------- Init ---------- */
   async function init() {
+    elements.soundBtn.textContent = soundOn ? '🔊' : '🔇';
+    elements.soundBtn.title = soundOn ? 'Ovozni o\'chirish' : 'Ovozni yoqish';
+
     const params = new URLSearchParams(window.location.search);
     const autoTest = params.get('test');
-
-    try {
-      const st = await fetch('/api/status').then((r) => r.json());
-      elements.modelName.textContent = st.model;
-      if (st.apiKeyConfigured) {
-        elements.apiStatus.className = 'status-dot green';
-        elements.apiStatusText.textContent = 'API ulangan';
-      } else {
-        elements.apiStatus.className = 'status-dot red';
-        elements.apiStatusText.textContent = 'API kalit yo\'q';
-        elements.apiBanner.classList.remove('hidden');
-      }
-    } catch {
-      elements.apiStatus.className = 'status-dot yellow';
-      elements.apiStatusText.textContent = 'Server aloqada emas';
-    }
 
     const s = store.sessions;
     const lastId = Object.keys(s).pop();
