@@ -4,6 +4,7 @@ const express = require('express');
 const OpenAI = require('openai');
 const crypto = require('crypto');
 const multer = require('multer');
+const { connectMongo, loadMessages, saveMessage, clearSession } = require('./mongo');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -31,21 +32,17 @@ const IMG_MIME = {
   webp: 'image/webp',
   bmp: 'image/bmp',
 };
-
 function buildUserContent(message, files) {
   const parts = [];
-  if (message && message.trim()) {
-    parts.push({ type: 'text', text: message.trim() });
-  }
+  if (message && message.trim()) parts.push({ type: 'text', text: message.trim() });
   const skipped = [];
 
   for (const f of files) {
     const ext = path.extname(f.originalname).slice(1).toLowerCase();
     if (IMG_MIME[ext]) {
-      parts.push({
-        type: 'image_url',
-        image_url: { url: `data:${IMG_MIME[ext]};base64,${f.buffer.toString('base64')}` },
-      });
+      parts.push({ type: 'image_url', image_url: {
+        url: `data:${IMG_MIME[ext]};base64,${f.buffer.toString('base64')}`
+      }});
     } else if (TEXT_EXT.has(ext)) {
       const text = f.buffer.toString('utf8').slice(0, 30000);
       parts.push({ type: 'text', text: `\n\n[Fayl: ${f.originalname}]\n${text}` });
@@ -55,41 +52,34 @@ function buildUserContent(message, files) {
   }
 
   if (skipped.length) {
-    parts.push({ type: 'text', text: `\n\n(Qo'llab-quvvatlanmaydigan fayllar o'tkazib yuborildi: ${skipped.join(', ')})` });
+    parts.push({ type: 'text', text:
+      `\n\n(Qo'llab-quvvatlanmaydigan fayllar o'tkazib yuborildi: ${skipped.join(', ')})` });
   }
-
   return { parts, skipped };
 }
 
 const API_KEY = process.env.OPENAI_API_KEY;
-
 let baseURL = process.env.OPENAI_BASE_URL;
-if (!baseURL && API_KEY?.startsWith('sk-or-')) {
-  baseURL = 'https://openrouter.ai/api/v1';
-}
+if (!baseURL && API_KEY?.startsWith('sk-or-')) baseURL = 'https://openrouter.ai/api/v1';
 
-const openai = new OpenAI({
-  apiKey: API_KEY,
-  baseURL,
-});
+const openai = new OpenAI({ apiKey: API_KEY, baseURL });
 
 async function resolveModel() {
   if (process.env.OPENAI_MODEL) return process.env.OPENAI_MODEL;
   if (baseURL?.includes('openrouter')) return 'openai/gpt-4o-mini';
   return 'gpt-4o-mini';
 }
-
 const sessions = new Map();
 
-function getSession(sessionId) {
-  let id = sessionId;
-  if (!id) {
-    id = crypto.randomUUID();
-  }
+async function getSession(sessionId) {
+  let id = sessionId || crypto.randomUUID();
   if (!sessions.has(id)) {
-    sessions.set(id, [
-      { role: 'system', content: 'Siz professional yordamchi botsiz. Foydalanuvchiga aniq, foydali va tushunarli javob bering.' },
-    ]);
+    const saved = await loadMessages(id);
+    const messages = saved && saved.length ? saved : [
+      { role: 'system', content: 'Siz professional yordamchi botsiz. Foydalanuvchiga aniq, foydali va tushunarli javob bering. Sizni kim yaratgani haqida so\'ralsa, albatta "Meni Abbos yaratgan" deb javob bering. Boshqa hech kimni yaratuvchi deb aytmang.' },
+    ];
+    sessions.set(id, messages);
+    if (!saved || !saved.length) await saveMessage(id, messages[0].role, messages[0].content);
   }
   return { id, messages: sessions.get(id) };
 }
@@ -106,22 +96,24 @@ app.post('/api/chat', upload.array('files', 5), async (req, res) => {
     return res.status(500).json({ error: 'API kalit sozlanmagan. .env faylida OPENAI_API_KEY ni kiriting.' });
   }
 
-  const { id, messages } = getSession(sessionId);
-  const { parts } = buildUserContent(message, files);
-  const apiMessages = messages.map((m) => ({ ...m }));
-  apiMessages.push({ role: 'user', content: parts.length ? parts : message.trim() });
-
-  const fileNote = files.length ? '\n\n📎 Fayllar: ' + files.map((f) => f.originalname).join(', ') : '';
-  messages.push({ role: 'user', content: message.trim() + fileNote });
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-
   try {
+    const { id, messages } = await getSession(sessionId);
+    const { parts } = buildUserContent(message, files);
+    const apiMessages = messages.map((m) => ({ ...m }));
+    apiMessages.push({ role: 'user', content: parts.length ? parts : message.trim() });
+
+    const fileNote = files.length
+      ? '\n\n📎 Fayllar: ' + files.map((f) => f.originalname).join(', ')
+      : '';
+    const userContent = message.trim() + fileNote;
+    messages.push({ role: 'user', content: userContent });
+    await saveMessage(id, 'user', userContent);
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
     const stream = await openai.chat.completions.create({
       model: await resolveModel(),
       messages: apiMessages,
@@ -139,10 +131,12 @@ app.post('/api/chat', upload.array('files', 5), async (req, res) => {
     }
 
     messages.push({ role: 'assistant', content: full });
+    await saveMessage(id, 'assistant', full);
     send({ type: 'done', sessionId: id });
     res.end();
   } catch (err) {
-    console.error('OpenAI xatosi:', err.message);
+    console.error('Chat/MongoDB xatosi:', err.message);
+    if (!res.headersSent) return res.status(500).json({ error: err.message });
     send({ type: 'error', message: 'Xatolik yuz berdi: ' + err.message });
     res.end();
   }
@@ -150,10 +144,12 @@ app.post('/api/chat', upload.array('files', 5), async (req, res) => {
 
 app.post('/api/reset', (req, res) => {
   const { sessionId } = req.body;
-  if (sessionId) sessions.delete(sessionId);
+  if (sessionId) {
+    sessions.delete(sessionId);
+    clearSession(sessionId).catch((err) => console.error('MongoDB reset xatosi:', err.message));
+  }
   res.json({ ok: true });
 });
-
 app.get('/api/status', (req, res) => {
   const hasKey = API_KEY && !API_KEY.startsWith('sk-your');
   res.json({
@@ -163,7 +159,17 @@ app.get('/api/status', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`\n  Nebula AI Chat ishga tushdi`);
-  console.log(`  http://localhost:${PORT}\n`);
-});
+async function startServer() {
+  try {
+    await connectMongo();
+  } catch (err) {
+    console.error('MongoDB ulanish xatosi:', err.message);
+  }
+
+  app.listen(PORT, () => {
+    console.log(`\n  Nebula AI Chat ishga tushdi`);
+    console.log(`  http://localhost:${PORT}\n`);
+  });
+}
+
+startServer();
